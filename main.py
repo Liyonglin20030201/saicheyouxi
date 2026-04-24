@@ -1,14 +1,22 @@
 """
 赛车改装冠军赛 - 主入口
-包含赛道俯视图、速度表盘、换挡指示灯等完整游戏界面
+包含赛道中心线追踪、碰撞检测、数据持久化等完整功能
 """
 import pygame
 import sys
 import os
 import math
+import pickle
 import random
 
 from ui_dashboard import DashboardUI
+from src.models.car import Car
+from src.models.track import Track
+from config.settings import (
+    TIRE_WEAR_RATES,
+    DATA_FILES, DEFAULT_PARTS, DEFAULT_TEAMS,
+    WEATHER_TYPES, TRACK_SURFACE_TYPES
+)
 
 WHITE = (255, 255, 255)
 BLACK = (0, 0, 0)
@@ -120,6 +128,43 @@ class TrackRenderer:
     
     def transform_point(self, x: float, y: float) -> tuple:
         return (x * self.scale + self.offset_x, y * self.scale + self.offset_y)
+    
+    def get_closest_track_point(self, player_x: float, player_y: float) -> tuple:
+        if not self.track_points:
+            return 0, {'x': 0, 'y': 0, 'angle': 0}
+        
+        closest_idx = 0
+        min_dist = float('inf')
+        
+        for i, point in enumerate(self.track_points):
+            dist = math.hypot(point['x'] - player_x, point['y'] - player_y)
+            if dist < min_dist:
+                min_dist = dist
+                closest_idx = i
+        
+        return closest_idx, self.track_points[closest_idx]
+    
+    def get_distance_from_center(self, player_x: float, player_y: float, 
+                                  closest_point: dict) -> float:
+        next_idx = (self.track_points.index(closest_point) + 1) % len(self.track_points)
+        next_point = self.track_points[next_idx]
+        
+        dx = next_point['x'] - closest_point['x']
+        dy = next_point['y'] - closest_point['y']
+        length = math.hypot(dx, dy)
+        
+        if length > 0:
+            nx = -dy / length
+            ny = dx / length
+        else:
+            nx = math.cos(closest_point['angle'] + math.pi/2)
+            ny = math.sin(closest_point['angle'] + math.pi/2)
+        
+        offset_x = player_x - closest_point['x']
+        offset_y = player_y - closest_point['y']
+        
+        distance = abs(offset_x * nx + offset_y * ny)
+        return distance
     
     def draw_track(self) -> None:
         if len(self.track_points) < 2:
@@ -616,6 +661,84 @@ class GameState:
         
         self.is_racing = False
         self.paused = False
+        
+        self.has_collision = False
+        self.collision_penalty_time = 0.0
+        
+        self.current_track_point_idx = 0
+        self.passed_track_points = set()
+        
+        self.weather_type = random.choice(WEATHER_TYPES)
+        self.surface_type = random.choice(TRACK_SURFACE_TYPES)
+
+
+def get_weather_wear_factor(weather_type: str) -> float:
+    if weather_type == 'sunny':
+        return 1.2
+    elif weather_type == 'rainy':
+        return 0.8
+    elif weather_type == 'hot':
+        return 1.5
+    return 1.0
+
+
+def get_surface_wear_factor(surface_type: str) -> float:
+    if surface_type == 'gravel':
+        return 1.8
+    elif surface_type == 'wet_grass':
+        return 0.6
+    return 1.0
+
+
+def load_data(data_dir: str = "data") -> dict:
+    if not os.path.exists(data_dir):
+        os.makedirs(data_dir)
+    
+    data = {
+        'track_records': {},
+        'parts_inventory': {},
+        'championship': {}
+    }
+    
+    for key, filename in DATA_FILES.items():
+        filepath = os.path.join(data_dir, filename)
+        if os.path.exists(filepath):
+            try:
+                with open(filepath, 'rb') as f:
+                    data[key] = pickle.load(f)
+            except (EOFError, pickle.PickleError):
+                data[key] = {}
+    
+    if not data['parts_inventory']:
+        data['parts_inventory'] = {p['id']: p for p in DEFAULT_PARTS}
+    
+    if not data['championship']:
+        data['championship'] = {t['id']: t for t in DEFAULT_TEAMS}
+    
+    return data
+
+
+def save_data(data: dict, data_dir: str = "data") -> bool:
+    if not os.path.exists(data_dir):
+        os.makedirs(data_dir)
+    
+    try:
+        for key, filename in DATA_FILES.items():
+            filepath = os.path.join(data_dir, filename)
+            with open(filepath, 'wb') as f:
+                pickle.dump(data[key], f)
+        return True
+    except Exception:
+        return False
+
+
+def format_lap_time(lap_time: float) -> str:
+    if lap_time <= 0:
+        return "--:--.---"
+    minutes = int(lap_time // 60)
+    seconds = int(lap_time % 60)
+    milliseconds = int((lap_time * 1000) % 1000)
+    return f"{minutes}:{seconds:02d}.{milliseconds:03d}"
 
 
 def main():
@@ -646,14 +769,20 @@ def main():
     
     dashboard = DashboardUI(screen)
     
+    player_car = Car()
+    
+    game_data = load_data()
+    
     running = True
     show_dashboard = False
+    race_finished = False
     
     while running:
         dt = clock.tick(FPS) / 1000.0
         
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
+                save_data(game_data)
                 running = False
             
             if event.type == pygame.KEYDOWN:
@@ -661,6 +790,7 @@ def main():
                     if show_dashboard:
                         show_dashboard = False
                     else:
+                        save_data(game_data)
                         running = False
                 
                 if event.key == pygame.K_TAB:
@@ -668,6 +798,8 @@ def main():
                 
                 if event.key == pygame.K_SPACE:
                     game_state.is_racing = not game_state.is_racing
+                    if not game_state.is_racing:
+                        save_data(game_data)
                 
                 if event.key in (pygame.K_w, pygame.K_UP):
                     game_state.throttle = 1.0
@@ -697,41 +829,142 @@ def main():
                 action = dashboard.handle_event(event)
                 if action == "reset":
                     dashboard.reset_tuning()
+                    player_car.engine_hp = 3
+                    player_car.gear_ratio = 3
+                    player_car.suspension_hardness = 3
+                    player_car.aero_downforce = 3
+                    player_car.brake_balance = 3
                 elif action == "practice":
                     show_dashboard = False
                     game_state.is_racing = True
+                    game_state.current_lap = 0
+                    game_state.lap_time = 0.0
+                    game_state.passed_track_points = set()
+                    game_state.current_track_point_idx = 0
+                    race_finished = False
                 elif action == "qualify":
                     show_dashboard = False
                     game_state.is_racing = True
+                    game_state.current_lap = 0
+                    game_state.lap_time = 0.0
+                    game_state.passed_track_points = set()
+                    game_state.current_track_point_idx = 0
+                    race_finished = False
         
-        if not game_state.paused and game_state.is_racing:
+        player_car.engine_hp = dashboard.engine_slider.value
+        player_car.gear_ratio = dashboard.gear_slider.value
+        player_car.suspension_hardness = dashboard.suspension_slider.value
+        player_car.aero_downforce = dashboard.aero_slider.value
+        player_car.brake_balance = dashboard.brake_slider.value
+        
+        effective_max_speed = player_car.get_max_speed()
+        effective_acceleration = player_car.get_acceleration_rate()
+        cornering_stability = player_car.get_cornering_stability()
+        
+        if not game_state.paused and game_state.is_racing and not race_finished:
+            max_speed_factor = effective_max_speed / 230.0
+            accel_factor = 8.0 / effective_acceleration
+            
             if game_state.throttle > 0:
-                game_state.speed += 150 * dt
+                game_state.speed += (150.0 * max_speed_factor / accel_factor) * dt
             else:
                 game_state.speed *= 0.98
             
             if game_state.brake > 0:
                 game_state.speed *= (1.0 - game_state.brake * 0.4)
             
-            game_state.speed = max(0, min(game_state.max_speed, game_state.speed))
+            game_state.speed = max(0, min(effective_max_speed, game_state.speed))
             
             if abs(game_state.speed) > 5:
-                turn_amount = 3.0 * (game_state.speed / game_state.max_speed)
+                turn_factor = cornering_stability
+                turn_amount = 3.0 * (game_state.speed / effective_max_speed) * turn_factor
                 game_state.player_angle += game_state.steering * turn_amount * dt
             
             game_state.player_x += math.cos(game_state.player_angle) * game_state.speed * 0.15 * dt
             game_state.player_y += math.sin(game_state.player_angle) * game_state.speed * 0.15 * dt
             
+            closest_idx, closest_point = track_renderer.get_closest_track_point(
+                game_state.player_x, game_state.player_y
+            )
+            
+            dist_from_center = track_renderer.get_distance_from_center(
+                game_state.player_x, game_state.player_y, closest_point
+            )
+            
+            if dist_from_center > track_renderer.track_width / 2:
+                if not game_state.has_collision:
+                    game_state.has_collision = True
+                    game_state.collision_penalty_time = 3.0
+                    game_state.lap_time += 3.0
+                    game_state.speed *= 0.7
+            else:
+                game_state.has_collision = False
+            
+            if game_state.collision_penalty_time > 0:
+                game_state.collision_penalty_time -= dt
+                if game_state.collision_penalty_time < 0:
+                    game_state.collision_penalty_time = 0
+            
+            if closest_idx not in game_state.passed_track_points:
+                prev_passed = len(game_state.passed_track_points)
+                game_state.passed_track_points.add(closest_idx)
+                
+                num_points = len(track_renderer.track_points)
+                if (len(game_state.passed_track_points) > num_points * 0.5 and 
+                    closest_idx == 0 and 
+                    prev_passed >= num_points - 5):
+                    
+                    game_state.current_lap += 1
+                    
+                    if game_state.lap_time < game_state.best_lap:
+                        game_state.best_lap = game_state.lap_time
+                    
+                    track_id = "custom_track"
+                    if track_id not in game_data['track_records']:
+                        game_data['track_records'][track_id] = {
+                            'best_lap': float('inf'),
+                            'history': []
+                        }
+                    
+                    if game_state.lap_time < game_data['track_records'][track_id]['best_lap']:
+                        game_data['track_records'][track_id]['best_lap'] = game_state.lap_time
+                    
+                    game_data['track_records'][track_id]['history'].append(game_state.lap_time)
+                    if len(game_data['track_records'][track_id]['history']) > 5:
+                        game_data['track_records'][track_id]['history'] = \
+                            game_data['track_records'][track_id]['history'][-5:]
+                    
+                    save_data(game_data)
+                    
+                    game_state.lap_time = 0.0
+                    game_state.passed_track_points = set()
+                    game_state.passed_track_points.add(0)
+            
             if game_state.speed > 0:
-                game_state.rpm = 2000 + (game_state.speed / game_state.max_speed) * 8000
+                game_state.rpm = 2000 + (game_state.speed / effective_max_speed) * 8000
             else:
                 game_state.rpm = 1000
             
             if game_state.speed > 10:
-                game_state.tire_wear = max(0.0, game_state.tire_wear - 0.0005 * game_state.speed * dt)
-                game_state.fuel_level = max(0.0, game_state.fuel_level - 0.01 * (game_state.speed / 100) * dt)
+                tire_wear_rate = TIRE_WEAR_RATES[player_car.tire_type]
+                weather_factor = get_weather_wear_factor(game_state.weather_type)
+                surface_factor = get_surface_wear_factor(game_state.surface_type)
+                
+                suspension_factor = 1.0 + (player_car.suspension_hardness - 3) * 0.1
+                
+                total_wear_rate = tire_wear_rate * weather_factor * surface_factor * suspension_factor
+                wear_per_frame = (total_wear_rate / 100.0) * (game_state.speed / 100.0) * dt
+                
+                game_state.tire_wear = max(0.0, game_state.tire_wear - wear_per_frame)
+                
+                fuel_consumption = 0.01 * (player_car.get_effective_hp() / 550.0) * (game_state.speed / 100.0)
+                game_state.fuel_level = max(0.0, game_state.fuel_level - fuel_consumption * dt)
             
             game_state.lap_time += dt
+            
+            if game_state.fuel_level <= 0 or game_state.tire_wear <= 0:
+                game_state.is_racing = False
+                race_finished = True
         
         screen.fill(DARK_GRAY)
         
@@ -744,7 +977,7 @@ def main():
                 game_state.player_x, 
                 game_state.player_y, 
                 game_state.player_angle,
-                (255, 50, 50),
+                player_car.color,
                 is_player=True
             )
             
@@ -762,7 +995,7 @@ def main():
             shift_indicator.draw(screen, font_tiny)
             
             tire_bar.update(game_state.tire_wear)
-            tire_bar.tire_type = game_state.tire_type
+            tire_bar.tire_type = player_car.tire_type
             tire_bar.draw(screen, font_small)
             
             fuel_bar.update(game_state.fuel_level)
@@ -773,18 +1006,25 @@ def main():
             lap_label = font_small.render(f"当前圈数: {game_state.current_lap}", True, WHITE)
             screen.blit(lap_label, (810, lap_info_y))
             
-            current_time = f"{int(game_state.lap_time // 60)}:{int(game_state.lap_time % 60):02d}.{int((game_state.lap_time * 1000) % 1000):03d}"
-            time_label = font_small.render(f"当前圈时: {current_time}", True, YELLOW)
+            current_time_str = format_lap_time(game_state.lap_time)
+            time_label = font_small.render(f"当前圈时: {current_time_str}", True, YELLOW)
             screen.blit(time_label, (810, lap_info_y + 30))
             
-            if game_state.best_lap < float('inf'):
-                best_time = f"{int(game_state.best_lap // 60)}:{int(game_state.best_lap % 60):02d}.{int((game_state.best_lap * 1000) % 1000):03d}"
-            else:
-                best_time = "--:--.---"
-            best_label = font_small.render(f"最佳圈时: {best_time}", True, GREEN)
+            best_time_str = format_lap_time(game_state.best_lap)
+            best_label = font_small.render(f"最佳圈时: {best_time_str}", True, GREEN)
             screen.blit(best_label, (810, lap_info_y + 60))
             
-            hint_y = 550
+            if game_state.has_collision:
+                collision_label = font_small.render("碰撞中!", True, RED)
+                screen.blit(collision_label, (810, lap_info_y + 90))
+            
+            weather_label = font_tiny.render(
+                f"天气: {game_state.weather_type}  路面: {game_state.surface_type}",
+                True, LIGHT_GRAY
+            )
+            screen.blit(weather_label, (810, lap_info_y + 120))
+            
+            hint_y = 620
             hint_label = font_tiny.render("控制方式:", True, LIGHT_GRAY)
             screen.blit(hint_label, (810, hint_y))
             
@@ -798,6 +1038,23 @@ def main():
             for i, ctrl in enumerate(controls):
                 ctrl_label = font_tiny.render(ctrl, True, GRAY)
                 screen.blit(ctrl_label, (810, hint_y + 20 + i * 18))
+            
+            if race_finished:
+                overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+                overlay.fill((0, 0, 0, 180))
+                screen.blit(overlay, (0, 0))
+                
+                finish_label = font_large.render("比赛结束!", True, YELLOW)
+                finish_rect = finish_label.get_rect(center=(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2 - 40))
+                screen.blit(finish_label, finish_rect)
+                
+                if game_state.fuel_level <= 0:
+                    reason = "燃油耗尽!"
+                else:
+                    reason = "轮胎磨损过度!"
+                reason_label = font_medium.render(reason, True, RED)
+                reason_rect = reason_label.get_rect(center=(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2 + 20))
+                screen.blit(reason_label, reason_rect)
         
         pygame.display.flip()
     
